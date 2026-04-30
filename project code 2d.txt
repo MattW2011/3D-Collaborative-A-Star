@@ -1,0 +1,455 @@
+#include <vector>
+#include <array>
+#include <iostream>
+#include <list>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <condition_variable>
+#include <fstream>
+#include <string>
+#include <cstdint>
+#include <cmath>
+#include <queue>
+#include <tuple>
+#include <limits>
+#include <unordered_map>
+
+const int MAP_WIDTH = 150;
+const int MAP_HEIGHT = 150;
+
+// bit-packed per-time-slice storage (row-major bits: y*MAP_WIDTH + x)
+static constexpr int NUM_CELLS = MAP_WIDTH * MAP_HEIGHT;
+static constexpr int BYTES_PER_SLICE = (NUM_CELLS + 7) / 8;
+std::vector<std::vector<uint8_t>> spaceTimeGrid; // [time][byteIndex]
+
+int TIME_HORIZON = 600;
+
+#pragma region Bit-access helpers
+static inline bool inBoundsXY(int x, int y) {
+	return x >= 0 && x < MAP_WIDTH && y >= 0 && y < MAP_HEIGHT;
+}
+static inline bool inBoundsT(int t) {
+	return t >= 0 && t < TIME_HORIZON;
+}
+
+// set (x,y,t) to 0 or 1
+static inline void setGridCell(int x, int y, int t, int value) {
+	if (!inBoundsXY(x, y) || !inBoundsT(t)) return;
+	int idx = y * MAP_WIDTH + x;
+	int byteIndex = idx >> 3;
+	int bit = idx & 7;
+	if (value)
+		spaceTimeGrid[t][byteIndex] |= (uint8_t)(1u << bit);
+	else
+		spaceTimeGrid[t][byteIndex] &= (uint8_t)~(1u << bit);
+}
+
+// get cell value as int (0/1)
+static inline int getGridValue(int x, int y, int t) {
+	if (!inBoundsXY(x, y) || !inBoundsT(t)) return 0;
+	int idx = y * MAP_WIDTH + x;
+	int byteIndex = idx >> 3;
+	int bit = idx & 7;
+	return (spaceTimeGrid[t][byteIndex] >> bit) & 1;
+}
+#pragma endregion
+
+#pragma region ObstacleFunctions
+void createPermRectObstacle(int startX, int startY, int endX, int endY) {
+	if (startX > endX) std::swap(startX, endX);
+	if (startY > endY) std::swap(startY, endY);
+	for (int x = startX; x <= endX; ++x) {
+		for (int y = startY; y <= endY; ++y) {
+			for (int t = 0; t < TIME_HORIZON; ++t) {
+				setGridCell(x, y, t, 1);
+			}
+		}
+	}
+}
+
+void removePermRectObstacle(int startX, int startY, int endX, int endY) {
+	if (startX > endX) std::swap(startX, endX);
+	if (startY > endY) std::swap(startY, endY);
+	for (int x = startX; x <= endX; ++x) {
+		for (int y = startY; y <= endY; ++y) {
+			for (int t = 0; t < TIME_HORIZON; ++t) {
+				setGridCell(x, y, t, 0);
+			}
+		}
+	}
+}
+
+void createTempRectObstacle(int startX, int startY, int endX, int endY, int startTime, int endTime) {
+	if (startX > endX) std::swap(startX, endX);
+	if (startY > endY) std::swap(startY, endY);
+	if (startTime > endTime) std::swap(startTime, endTime);
+	for (int x = startX; x <= endX; ++x) {
+		for (int y = startY; y <= endY; ++y) {
+			for (int t = startTime; t <= endTime; ++t) {
+				if (inBoundsT(t)) setGridCell(x, y, t, 1); // temporaries are treated as occupied (1)
+			}
+		}
+	}
+}
+
+void createPermCircleObstacle(int centerX, int centerY, int radius) {
+	for (int x = 0; x < MAP_WIDTH; ++x) {
+		for (int y = 0; y < MAP_HEIGHT; ++y) {
+			if (std::round((x - centerX) * (x - centerX) + (y - centerY) * (y - centerY)) <= radius * radius) {
+				for (int t = 0; t < TIME_HORIZON; ++t) {
+					setGridCell(x, y, t, 1);
+				}
+			}
+		}
+	}
+}
+
+void removePermCircleObstacle(int centerX, int centerY, int radius) {
+	for (int x = 0; x < MAP_WIDTH; ++x) {
+		for (int y = 0; y < MAP_HEIGHT; ++y) {
+			if (std::round((x - centerX) * (x - centerX) + (y - centerY) * (y - centerY)) <= radius * radius) {
+				for (int t = 0; t < TIME_HORIZON; ++t) {
+					setGridCell(x, y, t, 0);
+				}
+			}
+		}
+	}
+}
+
+void createTempCircleObstacle(int centerX, int centerY, int radius, int startTime, int endTime) {
+	for (int x = 0; x < MAP_WIDTH; ++x) {
+		for (int y = 0; y < MAP_HEIGHT; ++y) {
+			if (std::round((x - centerX) * (x - centerX) + (y - centerY) * (y - centerY)) <= radius * radius) {
+				for (int t = startTime; t <= endTime; ++t) {
+					if (inBoundsT(t)) setGridCell(x, y, t, 1);
+				}
+			}
+		}
+	}
+}
+
+void createSphereObstacle(int centerX, int centerY, int centerZ, int radius) {
+	for (int x = 0; x < MAP_WIDTH; ++x) {
+		for (int y = 0; y < MAP_HEIGHT; ++y) {
+			for (int t = 0; t < TIME_HORIZON; ++t) {
+				if (std::round((x - centerX) * (x - centerX) + (y - centerY) * (y - centerY) + (t - centerZ) * (t - centerZ)) <= radius * radius) {
+					setGridCell(x, y, t, 1);
+				}
+			}
+		}
+	}
+}
+
+void reserveSpace(int startX, int startY, int radius, int startTime, int endTime, int velocityX, int velocityY) {
+	for (int t = startTime; t <= endTime; ++t) {
+		int currentX = startX + velocityX * (t - startTime);
+		int currentY = startY + velocityY * (t - startTime);
+		for (int x = 0; x < MAP_WIDTH; ++x) {
+			for (int y = 0; y < MAP_HEIGHT; ++y) {
+				if (std::round((x - currentX) * (x - currentX) + (y - currentY) * (y - currentY)) <= radius * radius) {
+					if (inBoundsT(t)) setGridCell(x, y, t, 1);
+				}
+			}
+		}
+	}
+}
+#pragma endregion
+
+void initMap() {
+	spaceTimeGrid.clear();
+	spaceTimeGrid.reserve(TIME_HORIZON);
+	for (int t = 0; t < TIME_HORIZON; ++t) {
+		spaceTimeGrid.emplace_back(std::vector<uint8_t>(BYTES_PER_SLICE, 0));
+	}
+}
+
+void writeTuplesToFile(const std::vector<std::tuple<int, int, int>>& data, const std::string& filename) {
+	std::ofstream file(filename);
+	if (!file.is_open()) {
+		throw std::runtime_error("Could not open file.");
+	}
+
+	for (const auto& entry : data) {
+		file << std::get<2>(entry) << " "
+			<< std::get<0>(entry) << " "
+			<< std::get<1>(entry) << "\n";
+	}
+}
+
+// Pack a (x,y,t) triple into a single 64-bit key for maps.
+// Layout: [ t (32 bits) | y (16 bits) | x (16 bits) ]
+static inline uint64_t packKey(int x, int y, int t) {
+	return ((uint64_t)(uint32_t)t << 32) | ((uint64_t)(uint16_t)y << 16) | (uint64_t)(uint16_t)x;
+}
+static inline void unpackKey(uint64_t key, int& x, int& y, int& t) {
+	x = (int)(key & 0xFFFF);
+	y = (int)((key >> 16) & 0xFFFF);
+	t = (int)((key >> 32) & 0xFFFFFFFF);
+}
+
+// Memory-efficient A* over space-time: uses sparse hash maps instead of preallocating giant arrays.
+std::vector<std::tuple<int, int, int>> findPathAStarSpaceTime(
+	int startX, int startY, int goalX, int goalY,
+	int maxStep = 3,
+	double timeScale = 1.0,
+	double jumpPenalty = 1.0,       // extra cost per extra cell jumped
+	double turnPenaltyBase = 2,
+	int heuristicWeighting = 10
+) {
+	const int width = MAP_WIDTH;
+	const int height = MAP_HEIGHT;
+	const int timeHorizon = TIME_HORIZON;
+
+	if (startX < 0 || startX >= width || startY < 0 || startY >= height) return {};
+	if (goalX < 0 || goalX >= width || goalY < 0 || goalY >= height) return {};
+
+	int startTimeStep = 0;
+
+	bool foundFreeStart = false;
+	for (int t = startTimeStep; t < timeHorizon; ++t) {
+		if (getGridValue(startX, startY, t) == 0) { startTimeStep = t; foundFreeStart = true; break; }
+	}
+	if (!foundFreeStart) return {};
+
+	auto timeStart = std::chrono::high_resolution_clock::now();
+	size_t nodesExpanded = 0;
+	size_t nodesPushed = 0;
+
+	std::unordered_map<uint64_t, double> bestCostSoFar;
+	std::unordered_map<uint64_t, uint64_t> cameFrom;
+	bestCostSoFar.reserve(1 << 16);
+	cameFrom.reserve(1 << 16);
+
+	struct OpenNode { double fScore; uint64_t key; };
+	struct OpenNodeCmp { bool operator()(OpenNode const& a, OpenNode const& b) const { return a.fScore > b.fScore; } };
+	std::priority_queue<OpenNode, std::vector<OpenNode>, OpenNodeCmp> openQueue;
+
+	// Heuristic: minimal time (admissible), no penalties to keep optimistic.
+	auto heuristic = [&](int x, int y) -> double {
+		double dx = double(x - goalX);
+		double dy = double(y - goalY);
+		double dist = std::sqrt(dx * dx + dy * dy);
+		double minMoves = std::ceil(dist / double(std::max(1, maxStep)));
+		return heuristicWeighting * minMoves * timeScale;
+		};
+
+	uint64_t startKey = packKey(startX, startY, startTimeStep);
+	bestCostSoFar[startKey] = 0.0;
+	openQueue.push({ heuristic(startX, startY), startKey });
+	++nodesPushed;
+
+	while (!openQueue.empty()) {
+		auto current = openQueue.top();
+		openQueue.pop();
+
+		int curX, curY, curT;
+		unpackKey(current.key, curX, curY, curT);
+
+		auto itBest = bestCostSoFar.find(current.key);
+		if (itBest == bestCostSoFar.end()) continue;
+		double currentG = itBest->second;
+		double expectedF = currentG + heuristic(curX, curY);
+		if (current.fScore > expectedF + 1e-9) continue;
+
+		++nodesExpanded;
+
+		if (curX == goalX && curY == goalY) {
+			std::vector<std::tuple<int, int, int>> path;
+			for (uint64_t traceKey = current.key;;) {
+				int px, py, pt;
+				unpackKey(traceKey, px, py, pt);
+				path.emplace_back(px, py, pt);
+				auto itParent = cameFrom.find(traceKey);
+				if (itParent == cameFrom.end()) break;
+				traceKey = itParent->second;
+			}
+			std::reverse(path.begin(), path.end());
+			auto timeEnd = std::chrono::high_resolution_clock::now();
+			auto dur = std::chrono::duration_cast<std::chrono::microseconds>(timeEnd - timeStart).count();
+			std::cout << "A* finished: " << (dur / 1000.0) << " ms (" << dur << " us). "
+				<< "Expanded=" << nodesExpanded << " Pushed=" << nodesPushed << "\n";
+			return path;
+		}
+
+		for (int dx = -maxStep; dx <= maxStep; ++dx) {
+			for (int dy = -maxStep; dy <= maxStep; ++dy) {
+				int cheb = std::max(std::abs(dx), std::abs(dy));
+				if (cheb > maxStep) continue;
+
+				int nx = curX + dx;
+				int ny = curY + dy;
+				if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+
+				// discourage waiting
+				if (dx == 0 && dy == 0) {
+					int nextT = curT + 1;
+					if (nextT >= timeHorizon) continue;
+					if (getGridValue(curX, curY, nextT) != 0) continue;
+					uint64_t neighborKey = packKey(curX, curY, nextT);
+					double tentativeG = currentG + 100.0;
+					auto itNeighborBest = bestCostSoFar.find(neighborKey);
+					if (itNeighborBest == bestCostSoFar.end() || tentativeG + 1e-9 < itNeighborBest->second) {
+						bestCostSoFar[neighborKey] = tentativeG;
+						cameFrom[neighborKey] = current.key;
+						openQueue.push({ tentativeG + heuristic(curX, curY), neighborKey });
+						++nodesPushed;
+					}
+					continue;
+				}
+
+				// Discrete path length and time
+				int pathLen = cheb;
+				int deltaT = std::max(1, (int)std::round(pathLen * timeScale));
+				int nextT = curT + deltaT;
+				if (nextT >= timeHorizon) continue;
+
+				// Occupancy along Bresenham at interpolated times
+				int x0 = curX, y0 = curY, x1 = nx, y1 = ny;
+				int dxl = std::abs(x1 - x0), dyl = std::abs(y1 - y0);
+				int sx = (x0 < x1) ? 1 : -1;
+				int sy = (y0 < y1) ? 1 : -1;
+				int err = dxl - dyl;
+				int x = x0, y = y0;
+				bool blocked = false;
+				for (int step = 1; step <= pathLen; ++step) {
+					int e2 = 2 * err;
+					if (e2 > -dyl) { err -= dyl; x += sx; }
+					if (e2 < dxl) { err += dxl; y += sy; }
+					int mappedStep = (step * deltaT + pathLen / 2) / pathLen;
+					if (mappedStep < 1) mappedStep = 1;
+					int checkT = curT + std::min(deltaT, mappedStep);
+					if (checkT >= timeHorizon) { blocked = true; break; }
+					if (getGridValue(x, y, checkT) != 0) { blocked = true; break; }
+				}
+				if (blocked) continue;
+
+				// Extra jump penalty for longer steps
+				double jumpExtra = jumpPenalty > 0.0 ? jumpPenalty * double(pathLen - 1) : 0.0;
+
+				// Turn penalty: compare previous direction (from parent) with this move.
+				// If the direction changes, add a penalty proportional to the angle.
+				double turnPenalty = 0.0;
+				auto itParent = cameFrom.find(current.key);
+				if (itParent != cameFrom.end()) {
+					int px, py, pt;
+					unpackKey(itParent->second, px, py, pt);
+					int prevDx = curX - px;
+					int prevDy = curY - py;
+					// If there was actual movement
+					if (!(prevDx == 0 && prevDy == 0)) {
+						// Compute angle between (prevDx,prevDy) and (dx,dy) via cosine
+						double dot = double(prevDx * dx + prevDy * dy);
+						double mag1 = std::sqrt(double(prevDx * prevDx + prevDy * prevDy));
+						double mag2 = std::sqrt(double(dx * dx + dy * dy));
+						double cosTheta = (mag1 > 0.0 && mag2 > 0.0) ? dot / (mag1 * mag2) : 1.0; // 1.0 means same direction
+						// Penalty grows as direction deviates (cosTheta -> -1)
+						// Scale to [0..1]: (1 - cosTheta)/2, then multiply base
+						double deviation = (1.0 - cosTheta) * 0.5; // 0=straight, 1=opposite
+						turnPenalty = turnPenaltyBase * deviation;
+					}
+				}
+
+				uint64_t neighborKey = packKey(nx, ny, nextT);
+				double stepCost = double(deltaT) + jumpExtra + turnPenalty;
+				double tentativeG = currentG + stepCost;
+
+				auto itNeighborBest = bestCostSoFar.find(neighborKey);
+				if (itNeighborBest == bestCostSoFar.end() || tentativeG + 1e-9 < itNeighborBest->second) {
+					bestCostSoFar[neighborKey] = tentativeG;
+					cameFrom[neighborKey] = current.key;
+					openQueue.push({ tentativeG + heuristic(nx, ny), neighborKey });
+					++nodesPushed;
+				}
+			}
+		}
+	}
+
+	auto timeEnd = std::chrono::high_resolution_clock::now();
+	auto dur = std::chrono::duration_cast<std::chrono::microseconds>(timeEnd - timeStart).count();
+	std::cout << "A* finished (no path): " << (dur / 1000.0) << " ms (" << dur << " us). "
+		<< "Expanded=" << nodesExpanded << " Pushed=" << nodesPushed << "\n";
+	std::cout << "No path found by A*.\n";
+	return {};
+}
+
+int main() {
+	initMap();
+
+	//createPermRectObstacle(0, 0, MAP_WIDTH - 1, MAP_HEIGHT - 1);
+	//removePermRectObstacle(1, 1, MAP_WIDTH - 2, MAP_HEIGHT - 2);
+
+	for (int x = 20; x < MAP_WIDTH; x += 40) {
+		createPermRectObstacle(x - 1, 20, x + 1, MAP_HEIGHT/2 - 10);
+		createPermRectObstacle(x - 1, (MAP_HEIGHT / 2) + 10, x + 1, MAP_HEIGHT - 20);
+	}
+	for (int x = 40; x < MAP_WIDTH; x += 40) {
+		createPermRectObstacle(x - 1, 20, x + 1, MAP_HEIGHT/2 - 10);
+		createPermRectObstacle(x - 1, (MAP_HEIGHT / 2) + 10, x + 1, MAP_HEIGHT - 20);
+	}
+
+	int reserveSize = 4;
+
+	// find path and mark it as temporary obstacles
+	auto path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 0), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 0), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path1b.txt");
+	path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 1), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 1), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path2b.txt");
+	path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 2), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 2), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path3b.txt");
+	path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 3), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 3), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path4b.txt");
+	path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 4), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 4), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path5b.txt");
+	path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 5), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 5), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path6b.txt");
+	path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 6), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 6), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path7b.txt");
+	path = findPathAStarSpaceTime(5 + (((MAP_WIDTH-10)/7)* 7), 5, MAP_WIDTH - (5 + ((MAP_WIDTH-10)/7) * 7), MAP_HEIGHT - 5);
+	for (const auto& node : path) {
+		int x, y, t;
+		std::tie(x, y, t) = node;
+		createTempRectObstacle(x - reserveSize, y - reserveSize, x + reserveSize, y + reserveSize, t, t);
+	}
+	writeTuplesToFile(path, "path8b.txt");
+
+	// export visualization (unchanged)
+	// exportGreedyOBJ("map_greedy", 1.0f, 1.5f);
+
+	return 0;
+}
